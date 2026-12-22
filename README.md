@@ -74,3 +74,7 @@ time.
 - layer norm
 - loading Sermo's weights
 - multithreading
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
