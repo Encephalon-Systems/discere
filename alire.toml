@@ -1,0 +1,15 @@
+name = "discere"
+description = "A small learning library in Ada, modelled on Candle"
+version = "0.1.0"
+authors = ["VulpesPhantasma"]
+maintainers-logins = ["VulpesPhantasma"]
+licenses = "MIT"
+website = "https://github.com/Encephalon-Systems/discere"
+tags = ["ml", "autodiff", "neural-network", "spark"]
+project-files = ["discere.gpr"]
+executables = ["test_discere"]
+
+[configuration]
+generate_ada = false
+generate_gpr = false
+generate_c = false

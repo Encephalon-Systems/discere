@@ -48,7 +48,7 @@ Clear (G);
 ## Tests
 
 ```sh
-gprbuild -P discere.gpr && bin/test_discere
+alr build && bin/test_discere     # or: gprbuild -P discere.gpr
 gnatprove -P discere.gpr --level=2 -u discere-shapes.ads
 ```
 
