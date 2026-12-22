@@ -1,0 +1,15 @@
+project Discere is
+   for Source_Dirs use ("src", "tests");
+   for Object_Dir use "obj";
+   for Exec_Dir use "bin";
+   for Main use ("test_discere.adb");
+
+   package Compiler is
+      for Default_Switches ("Ada") use
+        ("-gnat2022", "-O2", "-gnatwa", "-gnatwe", "-gnaty3abcefhiklmnprt", "-gnatyM120", "-gnata");
+   end Compiler;
+
+   package Prove is
+      for Proof_Switches ("Ada") use ("--level=2");
+   end Prove;
+end Discere;
