@@ -21,6 +21,7 @@ Discere runs on the CPU, in f32, with 2-D row-major tensors.
 | `Discere.Graph` | `Tensor`s on a `Tape`. Every op computes its value at once and records how it was made. `Backward` accumulates gradients, adding parameters' gradients into the `Store`. |
 | `Discere.NN` | `Linear` and `Embedding` layers, with deterministic initialisation from a seeded generator. |
 | `Discere.Optim` | SGD, and AdamW with decoupled weight decay and bias correction. |
+| `Discere.Persist` | Saving and restoring what a `Store` has learned, to resume training exactly. |
 
 Ops: `Input`, `Var`, `Add`, `Sub`, `Mul`, `Add_Row` (broadcast bias),
 `Scale`, `Matmul`, `Transpose`, `Relu`, `Tanh`, `Sigmoid`, `Gelu`, `Sum`,
@@ -45,6 +46,34 @@ Step (Opt, Model);
 Clear (G);
 ```
 
+## Saving what was learned
+
+`Discere.Persist` writes a `Store`'s values, AdamW's two moments and the
+step count. That is everything needed to resume training exactly; gradients
+are not saved, because every step rebuilds them. The format is portable
+(little-endian integers and IEEE single-precision values). A save goes to a
+temporary file first and is then renamed into place, so a crash during a
+save leaves the previous file intact.
+
+```ada
+S : Saver := Open ("runs/model", Per_Session);
+...
+Save (S, Model);                     --  as often as wanted during the session
+
+--  Next time: build the same model, then
+Load (Model, Latest ("runs/model"));
+```
+
+| Mode | Files |
+|---|---|
+| `Overwrite` | One file, `model.dsc`, rewritten at every save |
+| `Per_Session` | One file per session, `model-0001.dsc`, `model-0002.dsc`, ...; each save in a session rewrites that session's file |
+| `Per_Save` | A new numbered file at every save, so every one is kept |
+
+`Load` needs a `Store` built with the same parameters in the same order and
+shapes. If the file does not match, it raises `Format_Error` and leaves the
+store as it was.
+
 ## Tests
 
 ```sh
@@ -52,16 +81,20 @@ alr build && bin/test_discere     # or: gprbuild -P discere.gpr
 gnatprove -P discere.gpr --level=2 -u discere-shapes.ads
 ```
 
-There are 21 tests:
+There are 34 tests:
 
 - every op's gradient against central finite differences (worst error
   below 10⁻⁴);
 - shape errors;
 - XOR, learned 4/4 in 300 AdamW steps;
 - a next-token table, built from an embedding, a linear layer and
-  cross-entropy (loss 1.95 → 0.0015).
+  cross-entropy (loss 1.95 → 0.0015);
+- saving and loading: restored exactly, training resumes bit for bit,
+  wrong shapes and truncated or foreign files refused, and each of the
+  three ways of keeping saves.
 
-A deliberately wrong tanh derivative fails three of them.
+A deliberately wrong tanh derivative fails three of them; skipping the
+restore of one AdamW moment fails three of the persistence tests.
 
 Floating-point kernels are plain Ada. Proving them free of float overflow
 would need bounds on the data, which training does not have. The tests are

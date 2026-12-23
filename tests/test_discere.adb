@@ -10,6 +10,10 @@ with Discere.Params; use Discere.Params;
 with Discere.Graph;  use Discere.Graph;
 with Discere.NN;
 with Discere.Optim;
+with Discere.Persist;
+with Ada.Directories;
+with Ada.Streams.Stream_IO;
+with Interfaces;
 
 procedure Test_Discere is
 
@@ -249,6 +253,150 @@ procedure Test_Discere is
               "next-token table learned: loss" & Real'Image (First) & " ->" & Real'Image (Last));
    end Check_Next_Token;
 
+   ----------------------------------------------------------- persistence
+
+   --  Save, load into a freshly built model, and resume: the next step must
+   --  give bit-identical values, because values, moments and the step count
+   --  all came back. Then the refusals, and the three ways to keep saves.
+   procedure Check_Persist is
+      use Discere.Persist;
+      Dir  : constant String := "obj/persist_test";
+      Opt  : constant Discere.Optim.AdamW := (Learning_Rate => 0.05, Weight_Decay => 0.01, others => <>);
+      X    : constant Real_Array := [0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0];
+      Y    : constant Discere.Graph.Index_Array := [0, 1, 1, 0];
+
+      function Build (Seed : Positive) return Store is
+         M   : Store;
+         Gen : Discere.NN.Generator := (State => Interfaces.Unsigned_64 (Seed));
+         L1  : constant Discere.NN.Linear := Discere.NN.New_Linear (M, Gen, 2, 8) with Unreferenced;
+         L2  : constant Discere.NN.Linear := Discere.NN.New_Linear (M, Gen, 8, 2) with Unreferenced;
+      begin
+         return M;
+      end Build;
+
+      procedure Train (M : in out Store; Steps : Positive) is
+         L1 : constant Discere.NN.Linear := (W => 1, B => 2);
+         L2 : constant Discere.NN.Linear := (W => 3, B => 4);
+      begin
+         for I in 1 .. Steps loop
+            declare
+               G    : Tape;
+               H    : constant Tensor := Tanh (G, Discere.NN.Forward (L1, G, M, Input (G, (4, 2), X)));
+               Loss : constant Tensor := Cross_Entropy (G, Discere.NN.Forward (L2, G, M, H), Y);
+            begin
+               Zero_Grad (M);
+               Backward (G, Loss, M);
+               Discere.Optim.Step (Opt, M);
+               Clear (G);
+            end;
+         end loop;
+      end Train;
+
+      function Same (A, B : Store) return Boolean is
+      begin
+         if A.Steps /= B.Steps or else A.Items.Last_Index /= B.Items.Last_Index then
+            return False;
+         end if;
+         for I in A.Items.First_Index .. A.Items.Last_Index loop
+            if A.Items (I).Shape /= B.Items (I).Shape
+              or else A.Items (I).Value.all /= B.Items (I).Value.all
+              or else A.Items (I).M.all /= B.Items (I).M.all
+              or else A.Items (I).V.all /= B.Items (I).V.all
+            then
+               return False;
+            end if;
+         end loop;
+         return True;
+      end Same;
+
+      Trained : Store := Build (7);
+      Fresh   : Store := Build (99);
+   begin
+      if Ada.Directories.Exists (Dir) then
+         Ada.Directories.Delete_Tree (Dir);
+      end if;
+      Ada.Directories.Create_Path (Dir);
+      Train (Trained, 40);
+      Save (Trained, Dir & "/m.dsc");
+      Expect (not Same (Trained, Fresh), "persist: a fresh model differs before loading");
+      Load (Fresh, Dir & "/m.dsc");
+      Expect (Same (Trained, Fresh), "persist: values, moments and step count restored exactly");
+      Train (Trained, 5);
+      Train (Fresh, 5);
+      Expect (Same (Trained, Fresh), "persist: training resumes bit for bit");
+
+      --  Refusals leave the store as it was.
+      declare
+         Other : Store;
+         Gen   : Discere.NN.Generator := (State => 3);
+         L     : constant Discere.NN.Linear := Discere.NN.New_Linear (Other, Gen, 2, 9) with Unreferenced;
+         L2    : constant Discere.NN.Linear := Discere.NN.New_Linear (Other, Gen, 9, 2) with Unreferenced;
+         Copy  : constant Real_Array := Other.Items (1).Value.all;
+         Raised : Boolean := False;
+      begin
+         begin
+            Load (Other, Dir & "/m.dsc");
+         exception
+            when Format_Error => Raised := True;
+         end;
+         Expect (Raised and then Other.Items (1).Value.all = Copy,
+                 "persist: another shape is refused, the store unchanged");
+      end;
+      declare
+         F      : Ada.Streams.Stream_IO.File_Type;
+         Raised : Boolean := False;
+      begin
+         Ada.Streams.Stream_IO.Create (F, Ada.Streams.Stream_IO.Out_File, Dir & "/short.dsc");
+         String'Write (Ada.Streams.Stream_IO.Stream (F), "DISCERE1" & Character'Val (1));
+         Ada.Streams.Stream_IO.Close (F);
+         begin
+            Load (Fresh, Dir & "/short.dsc");
+         exception
+            when Format_Error => Raised := True;
+         end;
+         Expect (Raised, "persist: a truncated file is refused");
+         Raised := False;
+         begin
+            Load (Fresh, "discere.gpr");
+         exception
+            when Format_Error => Raised := True;
+         end;
+         Expect (Raised, "persist: a file that is not Discere's is refused");
+      end;
+
+      --  The three ways to keep saves.
+      declare
+         use Ada.Directories;
+         Base : constant String := Dir & "/run";
+         S    : Saver := Open (Base, Overwrite);
+      begin
+         Save (S, Trained);
+         Save (S, Trained);
+         Expect (Last_Written (S) = Base & ".dsc" and then Exists (Base & ".dsc")
+                 and then not Exists (Base & "-0001.dsc"),
+                 "persist: Overwrite keeps one file");
+         S := Open (Base, Per_Session);
+         Save (S, Trained);
+         Save (S, Trained);
+         Expect (Last_Written (S) = Base & "-0001.dsc" and then not Exists (Base & "-0002.dsc"),
+                 "persist: Per_Session rewrites its own file");
+         S := Open (Base, Per_Session);
+         Save (S, Trained);
+         Expect (Last_Written (S) = Base & "-0002.dsc", "persist: the next session gets the next file");
+         S := Open (Base, Per_Save);
+         Save (S, Trained);
+         Save (S, Trained);
+         Expect (Last_Written (S) = Base & "-0004.dsc" and then Exists (Base & "-0003.dsc"),
+                 "persist: Per_Save keeps every save");
+         Expect (Latest (Base) = Base & "-0004.dsc" and then Latest (Dir & "/none") = "",
+                 "persist: Latest finds the newest save");
+         Load (Fresh, Latest (Base));
+         Expect (Same (Trained, Fresh), "persist: the newest save loads");
+         Expect (not Exists (Base & "-0004.dsc.tmp"), "persist: no temporary file is left");
+      end;
+      Ada.Directories.Delete_Tree (Dir);
+   end Check_Persist;
+
 begin
    P1 := Add (St, (Rows => 3, Cols => 4), Away (12));
    P2 := Add (St, (Rows => 3, Cols => 4), Away (12));
@@ -276,6 +424,7 @@ begin
    Check_Shape_Errors;
    Check_Xor;
    Check_Next_Token;
+   Check_Persist;
 
    New_Line;
    Put_Line (if Failures = 0 then "all passed" else Natural'Image (Failures) & " failed");
