@@ -10,7 +10,8 @@ tensor type, a recorded graph for gradients, and thin layer and optimiser
 packages on top. Burn's strength is its generic backends, built on Rust
 traits; that does not carry over to Ada and would only add weight.
 
-Discere runs on the CPU, in f32, with 2-D row-major tensors.
+Discere runs on the CPU, in f32, with 2-D row-major tensors, on half the
+machine's physical cores (at least one thread): six cores, three threads.
 
 ## Packages
 
@@ -22,6 +23,7 @@ Discere runs on the CPU, in f32, with 2-D row-major tensors.
 | `Discere.NN` | `Linear` and `Embedding` layers, with deterministic initialisation from a seeded generator. |
 | `Discere.Optim` | SGD, and AdamW with decoupled weight decay and bias correction. |
 | `Discere.Persist` | Saving and restoring what a `Store` has learned, to resume training exactly. |
+| `Discere.Parallel` | The thread count and `For_Each`, which splits a range of rows across threads. |
 
 Ops: `Input`, `Var`, `Add`, `Sub`, `Mul`, `Add_Row` (broadcast bias),
 `Scale`, `Matmul`, `Transpose`, `Relu`, `Tanh`, `Sigmoid`, `Gelu`, `Sum`,
@@ -81,7 +83,7 @@ alr build && bin/test_discere     # or: gprbuild -P discere.gpr
 gnatprove -P discere.gpr --level=2 -u discere-shapes.ads
 ```
 
-There are 34 tests:
+There are 38 tests:
 
 - every op's gradient against central finite differences (worst error
   below 10⁻⁴);
@@ -91,7 +93,9 @@ There are 34 tests:
   cross-entropy (loss 1.95 → 0.0015);
 - saving and loading: restored exactly, training resumes bit for bit,
   wrong shapes and truncated or foreign files refused, and each of the
-  three ways of keeping saves.
+  three ways of keeping saves;
+- threads: the count (half the physical cores, at least one), and one
+  thread and many giving the same bits.
 
 A deliberately wrong tanh derivative fails three of them; skipping the
 restore of one AdamW moment fails three of the persistence tests.
@@ -111,3 +115,19 @@ time.
 ## Licence
 
 MIT. See [LICENSE](LICENSE).
+
+## Threads
+
+`Discere.Parallel.Threads` is half the physical cores, rounded down, and at
+least 1: on six cores, three threads; on one core, one. Physical cores are
+counted from Linux's CPU topology (`/sys/devices/system/cpu`), so a core's
+second hardware thread does not count twice; elsewhere the count falls back
+to the processors the runtime sees. `Set_Threads` overrides it.
+
+Matrix products, softmax, cross-entropy and the elementwise functions split
+their rows across those threads, forward and backward. Each thread writes
+only its own rows, and every sum adds its terms in the same order as on one
+thread, so the results are the same bits whatever the thread count (the
+tests check this). Work too small to repay a thread (`Min_Work`) stays on
+the calling thread. An exception in any part is raised in the caller once
+every part has stopped.

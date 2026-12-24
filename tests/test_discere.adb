@@ -11,6 +11,8 @@ with Discere.Graph;  use Discere.Graph;
 with Discere.NN;
 with Discere.Optim;
 with Discere.Persist;
+with Discere.Parallel;
+with Ada.Real_Time;
 with Ada.Directories;
 with Ada.Streams.Stream_IO;
 with Interfaces;
@@ -397,6 +399,107 @@ procedure Test_Discere is
       Ada.Directories.Delete_Tree (Dir);
    end Check_Persist;
 
+   ------------------------------------------------------------- threads
+
+   --  Half the physical cores, at least one; every index covered once; an
+   --  exception in a worker reaches the caller; and one step of a model large
+   --  enough to be split gives the same bits on one thread and on many.
+   procedure Check_Threads is
+      use Ada.Real_Time;
+      Default : constant Positive := Discere.Parallel.Threads;
+      Many    : constant Positive := Positive'Max (Default, 4);
+   begin
+      Put_Line ("     " & Positive'Image (Discere.Parallel.Physical_Cores) & " physical cores,"
+                & Positive'Image (Default) & " threads");
+      Expect (Default = Positive'Max (Discere.Parallel.Physical_Cores / 2, 1),
+              "threads: half the physical cores, at least 1");
+
+      Discere.Parallel.Set_Threads (Many);
+      declare
+         Marks : array (0 .. 9_999) of Natural := [others => 0];
+         procedure Mark (Lo, Hi : Natural) is
+         begin
+            for I in Lo .. Hi loop
+               Marks (I) := Marks (I) + 1;
+            end loop;
+         end Mark;
+      begin
+         Discere.Parallel.For_Each (0, Marks'Last, Mark'Access, Per_Item => 1_000);
+         Expect ((for all M of Marks => M = 1), "threads: every index once");
+      end;
+      declare
+         procedure Fail (Lo, Hi : Natural) is
+         begin
+            if Lo > 0 and then Hi >= Lo then
+               raise Program_Error with "part from" & Natural'Image (Lo);
+            end if;
+         end Fail;
+         Raised : Boolean := False;
+      begin
+         begin
+            Discere.Parallel.For_Each (0, 999, Fail'Access, Per_Item => 1_000);
+         exception
+            when Program_Error =>
+               Raised := True;
+         end;
+         Expect (Raised, "threads: a worker's exception reaches the caller");
+      end;
+
+      declare
+         Model : Store;
+         Init  : Discere.NN.Generator;
+         W1    : constant Param_Id := Add (Model, (Rows => 96, Cols => 160), [0 .. 96 * 160 - 1 => 0.0]);
+         W2    : constant Param_Id := Add (Model, (Rows => 160, Cols => 300), [0 .. 160 * 300 - 1 => 0.0]);
+         X     : Real_Array (0 .. 64 * 96 - 1);
+         Y     : Index_Array (0 .. 63);
+
+         type Result is record
+            Loss   : Real;
+            G1, G2 : Real_Array (0 .. 160 * 300 - 1);
+         end record;
+
+         procedure Step (R : out Result; Took : out Duration) is
+            G     : Tape;
+            Start : constant Time := Clock;
+         begin
+            Zero_Grad (Model);
+            declare
+               H : constant Tensor := Gelu (G, Matmul (G, Input (G, (64, 96), X), Var (G, Model, W1)));
+               L : constant Tensor := Cross_Entropy (G, Matmul (G, H, Var (G, Model, W2)), Y);
+            begin
+               Backward (G, L, Model);
+               R.Loss := Item (G, L);
+            end;
+            Took := To_Duration (Clock - Start);
+            R.G1 := [others => 0.0];
+            R.G1 (0 .. 96 * 160 - 1) := Params.Grad (Model, W1);
+            R.G2 := Params.Grad (Model, W2);
+            Clear (G);
+         end Step;
+
+         One, Several : Result;
+         T1, Tn       : Duration;
+      begin
+         for V of X loop
+            V := Discere.NN.Uniform (Init, 1.0);
+         end loop;
+         for I in Y'Range loop
+            Y (I) := (I * 37) mod 300;
+         end loop;
+         Params.Set_Value (Model, W1, [for I in 0 .. 96 * 160 - 1 => Discere.NN.Uniform (Init, 0.1)]);
+         Params.Set_Value (Model, W2, [for I in 0 .. 160 * 300 - 1 => Discere.NN.Uniform (Init, 0.1)]);
+         Discere.Parallel.Set_Threads (1);
+         Step (One, T1);
+         Discere.Parallel.Set_Threads (Many);
+         Step (Several, Tn);
+         Put_Line ("      one step: 1 thread" & Duration'Image (T1) & " s," & Positive'Image (Many)
+                   & " threads" & Duration'Image (Tn) & " s");
+         Expect (One.Loss = Several.Loss and then One.G1 = Several.G1 and then One.G2 = Several.G2,
+                 "threads: one and many give the same bits");
+      end;
+      Discere.Parallel.Set_Threads (Default);
+   end Check_Threads;
+
 begin
    P1 := Add (St, (Rows => 3, Cols => 4), Away (12));
    P2 := Add (St, (Rows => 3, Cols => 4), Away (12));
@@ -425,6 +528,7 @@ begin
    Check_Xor;
    Check_Next_Token;
    Check_Persist;
+   Check_Threads;
 
    New_Line;
    Put_Line (if Failures = 0 then "all passed" else Natural'Image (Failures) & " failed");

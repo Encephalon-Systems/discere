@@ -1,5 +1,6 @@
 with Ada.Numerics.Elementary_Functions; use Ada.Numerics.Elementary_Functions;
 with Ada.Unchecked_Deallocation;
+with Discere.Parallel;
 
 package body Discere.Graph is
 
@@ -131,19 +132,24 @@ package body Discere.Graph is
       declare
          NA : constant Node := Node_Of (G, A);
          V  : constant Params.Real_Access := Zeros (Numel (NA.S));
+
+         procedure Part (Lo, Hi : Natural) is
+         begin
+            for I in Lo .. Hi loop
+               declare
+                  X : constant Real := NA.Value (I);
+               begin
+                  V (I) := (case K is
+                     when Op_Scale   => C * X,
+                     when Op_Relu    => Real'Max (X, 0.0),
+                     when Op_Tanh    => Tanh (X),
+                     when Op_Sigmoid => 1.0 / (1.0 + Exp (-X)),
+                     when others     => 0.5 * X * (1.0 + Tanh (Sqrt_2_Over_Pi * (X + Gelu_K * X ** 3))));
+               end;
+            end loop;
+         end Part;
       begin
-         for I in V'Range loop
-            declare
-               X : constant Real := NA.Value (I);
-            begin
-               V (I) := (case K is
-                  when Op_Scale   => C * X,
-                  when Op_Relu    => Real'Max (X, 0.0),
-                  when Op_Tanh    => Tanh (X),
-                  when Op_Sigmoid => 1.0 / (1.0 + Exp (-X)),
-                  when others     => 0.5 * X * (1.0 + Tanh (Sqrt_2_Over_Pi * (X + Gelu_K * X ** 3))));
-            end;
-         end loop;
+         Parallel.For_Each (V'First, V'Last, Part'Access, Per_Item => (if K in Op_Scale | Op_Relu then 1 else 32));
          return Push (G, (Kind => K, A => A.Id, C => C, S => NA.S, Value => V, others => <>));
       end;
    end Unary;
@@ -170,18 +176,24 @@ package body Discere.Graph is
          declare
             S : constant Shape := Matmul_Shape (NA.S, NB.S);
             V : constant Params.Real_Access := Zeros (Numel (S));
-         begin
-            for I in 0 .. NA.S.Rows - 1 loop
-               for K in 0 .. NA.S.Cols - 1 loop
-                  declare
-                     AIK : constant Real := NA.Value (Offset (NA.S, I, K));
-                  begin
-                     for J in 0 .. NB.S.Cols - 1 loop
-                        V (Offset (S, I, J)) := V (Offset (S, I, J)) + AIK * NB.Value (Offset (NB.S, K, J));
-                     end loop;
-                  end;
+
+            procedure Rows (Lo, Hi : Natural) is
+            begin
+               for I in Lo .. Hi loop
+                  for K in 0 .. NA.S.Cols - 1 loop
+                     declare
+                        AIK : constant Real := NA.Value (Offset (NA.S, I, K));
+                     begin
+                        for J in 0 .. NB.S.Cols - 1 loop
+                           V (Offset (S, I, J)) := V (Offset (S, I, J)) + AIK * NB.Value (Offset (NB.S, K, J));
+                        end loop;
+                     end;
+                  end loop;
                end loop;
-            end loop;
+            end Rows;
+         begin
+            Parallel.For_Each (0, NA.S.Rows - 1, Rows'Access,
+                               Per_Item => Long_Long_Integer (NA.S.Cols) * Long_Long_Integer (NB.S.Cols));
             return Push (G, (Kind => Op_Matmul, A => A.Id, B => B.Id, S => S, Value => V, others => <>));
          end;
       end;
@@ -248,10 +260,15 @@ package body Discere.Graph is
       declare
          NA : constant Node := Node_Of (G, A);
          V  : constant Params.Real_Access := Zeros (Numel (NA.S));
+
+         procedure Rows (Lo, Hi : Natural) is
+         begin
+            for R in Lo .. Hi loop
+               Row_Log_Softmax (NA.S, NA.Value.all, V.all, R);
+            end loop;
+         end Rows;
       begin
-         for R in 0 .. NA.S.Rows - 1 loop
-            Row_Log_Softmax (NA.S, NA.Value.all, V.all, R);
-         end loop;
+         Parallel.For_Each (0, NA.S.Rows - 1, Rows'Access, Per_Item => 32 * Long_Long_Integer (NA.S.Cols));
          return Push (G, (Kind => Op_Log_Softmax, A => A.Id, S => NA.S, Value => V, others => <>));
       end;
    end Log_Softmax;
@@ -277,14 +294,30 @@ package body Discere.Graph is
                Free (Ids);
                raise Shape_Error with "Cross_Entropy: a target is not a column";
             end if;
-            Row_Log_Softmax (NA.S, NA.Value.all, LS.all, R);
-            Loss := Loss - LS (Offset (NA.S, R, Ids (R)));
          end loop;
+         declare
+            Row_Loss : Real_Array (0 .. NA.S.Rows - 1);
+
+            --  Each row's log-softmax, its target's term, then its softmax,
+            --  kept for Backward.
+            procedure Rows (Lo, Hi : Natural) is
+            begin
+               for R in Lo .. Hi loop
+                  Row_Log_Softmax (NA.S, NA.Value.all, LS.all, R);
+                  Row_Loss (R) := LS (Offset (NA.S, R, Ids (R)));
+                  for C in 0 .. NA.S.Cols - 1 loop
+                     LS (Offset (NA.S, R, C)) := Exp (LS (Offset (NA.S, R, C)));
+                  end loop;
+               end loop;
+            end Rows;
+         begin
+            Parallel.For_Each (0, NA.S.Rows - 1, Rows'Access, Per_Item => 48 * Long_Long_Integer (NA.S.Cols));
+            --  Summed in row order, as one thread would.
+            for R in Row_Loss'Range loop
+               Loss := Loss - Row_Loss (R);
+            end loop;
+         end;
          V (0) := Loss / Real (NA.S.Rows);
-         --  Keep softmax for Backward.
-         for I in LS'Range loop
-            LS (I) := Exp (LS (I));
-         end loop;
          return Push (G, (Kind => Op_Cross_Entropy, A => Logits.Id, S => Scalar,
                           Value => V, Ids => Ids, Aux => LS, others => <>));
       end;
@@ -400,22 +433,27 @@ package body Discere.Graph is
                   declare
                      DA : Real_Array renames G.Nodes (N.A).Grad.all;
                      XA : Real_Array renames G.Nodes (N.A).Value.all;
+                     procedure Part (Lo, Hi : Natural) is
+                     begin
+                        for I in Lo .. Hi loop
+                           DA (I) := DA (I) + D (I) *
+                             (case N.Kind is
+                                 when Op_Scale   => N.C,
+                                 when Op_Relu    => (if XA (I) > 0.0 then 1.0 else 0.0),
+                                 when Op_Tanh    => 1.0 - Y (I) * Y (I),
+                                 when Op_Sigmoid => Y (I) * (1.0 - Y (I)),
+                                 when others     =>
+                                    (declare
+                                        X : constant Real := XA (I);
+                                        T : constant Real := Tanh (Sqrt_2_Over_Pi * (X + Gelu_K * X ** 3));
+                                     begin
+                                        0.5 * (1.0 + T)
+                                        + 0.5 * X * (1.0 - T * T) * Sqrt_2_Over_Pi * (1.0 + 3.0 * Gelu_K * X * X)));
+                        end loop;
+                     end Part;
                   begin
-                     for I in D'Range loop
-                        DA (I) := DA (I) + D (I) *
-                          (case N.Kind is
-                              when Op_Scale   => N.C,
-                              when Op_Relu    => (if XA (I) > 0.0 then 1.0 else 0.0),
-                              when Op_Tanh    => 1.0 - Y (I) * Y (I),
-                              when Op_Sigmoid => Y (I) * (1.0 - Y (I)),
-                              when others     =>
-                                 (declare
-                                     X : constant Real := XA (I);
-                                     T : constant Real := Tanh (Sqrt_2_Over_Pi * (X + Gelu_K * X ** 3));
-                                  begin
-                                     0.5 * (1.0 + T)
-                                     + 0.5 * X * (1.0 - T * T) * Sqrt_2_Over_Pi * (1.0 + 3.0 * Gelu_K * X * X)));
-                     end loop;
+                     Parallel.For_Each (D'First, D'Last, Part'Access,
+                                        Per_Item => (if N.Kind in Op_Scale | Op_Relu then 1 else 32));
                   end;
 
                when Op_Matmul =>
@@ -426,22 +464,44 @@ package body Discere.Graph is
                      DB : Real_Array renames G.Nodes (N.B).Grad.all;
                      XA : Real_Array renames G.Nodes (N.A).Value.all;
                      XB : Real_Array renames G.Nodes (N.B).Value.all;
-                  begin
-                     --  dA = dC Bt, dB = At dC.
-                     for I in 0 .. SA.Rows - 1 loop
-                        for K in 0 .. SA.Cols - 1 loop
-                           declare
-                              Acc : Real := 0.0;
-                              AIK : constant Real := XA (Offset (SA, I, K));
-                           begin
-                              for J in 0 .. SB.Cols - 1 loop
-                                 Acc := Acc + D (Offset (N.S, I, J)) * XB (Offset (SB, K, J));
-                                 DB (Offset (SB, K, J)) := DB (Offset (SB, K, J)) + AIK * D (Offset (N.S, I, J));
-                              end loop;
-                              DA (Offset (SA, I, K)) := DA (Offset (SA, I, K)) + Acc;
-                           end;
+                     --  dA = dC Bt, by rows of A.
+                     procedure A_Rows (Lo, Hi : Natural) is
+                     begin
+                        for I in Lo .. Hi loop
+                           for K in 0 .. SA.Cols - 1 loop
+                              declare
+                                 Acc : Real := 0.0;
+                              begin
+                                 for J in 0 .. SB.Cols - 1 loop
+                                    Acc := Acc + D (Offset (N.S, I, J)) * XB (Offset (SB, K, J));
+                                 end loop;
+                                 DA (Offset (SA, I, K)) := DA (Offset (SA, I, K)) + Acc;
+                              end;
+                           end loop;
                         end loop;
-                     end loop;
+                     end A_Rows;
+
+                     --  dB = At dC, by rows of B. Each element still adds
+                     --  its terms in the order of A's rows.
+                     procedure B_Rows (Lo, Hi : Natural) is
+                     begin
+                        for K in Lo .. Hi loop
+                           for I in 0 .. SA.Rows - 1 loop
+                              declare
+                                 AIK : constant Real := XA (Offset (SA, I, K));
+                              begin
+                                 for J in 0 .. SB.Cols - 1 loop
+                                    DB (Offset (SB, K, J)) := DB (Offset (SB, K, J)) + AIK * D (Offset (N.S, I, J));
+                                 end loop;
+                              end;
+                           end loop;
+                        end loop;
+                     end B_Rows;
+
+                     Work : constant Long_Long_Integer := Long_Long_Integer (SB.Cols);
+                  begin
+                     Parallel.For_Each (0, SA.Rows - 1, A_Rows'Access, Per_Item => Work * Long_Long_Integer (SA.Cols));
+                     Parallel.For_Each (0, SB.Rows - 1, B_Rows'Access, Per_Item => Work * Long_Long_Integer (SA.Rows));
                   end;
 
                when Op_Transpose =>
@@ -470,20 +530,25 @@ package body Discere.Graph is
                when Op_Log_Softmax =>
                   declare
                      DA : Real_Array renames G.Nodes (N.A).Grad.all;
+
+                     procedure Rows (Lo, Hi : Natural) is
+                     begin
+                        for R in Lo .. Hi loop
+                           declare
+                              Total : Real := 0.0;
+                           begin
+                              for C in 0 .. N.S.Cols - 1 loop
+                                 Total := Total + D (Offset (N.S, R, C));
+                              end loop;
+                              for C in 0 .. N.S.Cols - 1 loop
+                                 DA (Offset (N.S, R, C)) := DA (Offset (N.S, R, C))
+                                   + D (Offset (N.S, R, C)) - Exp (Y (Offset (N.S, R, C))) * Total;
+                              end loop;
+                           end;
+                        end loop;
+                     end Rows;
                   begin
-                     for R in 0 .. N.S.Rows - 1 loop
-                        declare
-                           Total : Real := 0.0;
-                        begin
-                           for C in 0 .. N.S.Cols - 1 loop
-                              Total := Total + D (Offset (N.S, R, C));
-                           end loop;
-                           for C in 0 .. N.S.Cols - 1 loop
-                              DA (Offset (N.S, R, C)) := DA (Offset (N.S, R, C))
-                                + D (Offset (N.S, R, C)) - Exp (Y (Offset (N.S, R, C))) * Total;
-                           end loop;
-                        end;
-                     end loop;
+                     Parallel.For_Each (0, N.S.Rows - 1, Rows'Access, Per_Item => 32 * Long_Long_Integer (N.S.Cols));
                   end;
 
                when Op_Cross_Entropy =>
@@ -491,13 +556,18 @@ package body Discere.Graph is
                      SA : constant Shape := G.Nodes (N.A).S;
                      DA : Real_Array renames G.Nodes (N.A).Grad.all;
                      K  : constant Real := D (0) / Real (SA.Rows);
-                  begin
-                     for R in 0 .. SA.Rows - 1 loop
-                        for C in 0 .. SA.Cols - 1 loop
-                           DA (Offset (SA, R, C)) := DA (Offset (SA, R, C)) + K *
-                             (N.Aux (Offset (SA, R, C)) - (if C = N.Ids (R) then 1.0 else 0.0));
+
+                     procedure Rows (Lo, Hi : Natural) is
+                     begin
+                        for R in Lo .. Hi loop
+                           for C in 0 .. SA.Cols - 1 loop
+                              DA (Offset (SA, R, C)) := DA (Offset (SA, R, C)) + K *
+                                (N.Aux (Offset (SA, R, C)) - (if C = N.Ids (R) then 1.0 else 0.0));
+                           end loop;
                         end loop;
-                     end loop;
+                     end Rows;
+                  begin
+                     Parallel.For_Each (0, SA.Rows - 1, Rows'Access, Per_Item => 4 * Long_Long_Integer (SA.Cols));
                   end;
 
                when Op_Embedding =>
