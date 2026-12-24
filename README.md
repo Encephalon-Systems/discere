@@ -27,7 +27,9 @@ machine's physical cores (at least one thread): six cores, three threads.
 
 Ops: `Input`, `Var`, `Add`, `Sub`, `Mul`, `Add_Row` (broadcast bias),
 `Scale`, `Matmul`, `Transpose`, `Relu`, `Tanh`, `Sigmoid`, `Gelu`, `Sum`,
-`Mean`, `Log_Softmax`, `Cross_Entropy` and `Embedding`. A shape mismatch
+`Mean`, `Log_Softmax`, `Cross_Entropy`, `Embedding`, and for a transformer
+`Normalize` (layer normalisation without gain), `Mul_Row` (broadcast gain),
+`Softmax`, `Slice_Cols`, `Slice_Rows` and `Concat_Cols`. A shape mismatch
 raises `Shape_Error` at the op that caused it.
 
 ## Example
@@ -83,10 +85,11 @@ alr build && bin/test_discere     # or: gprbuild -P discere.gpr
 gnatprove -P discere.gpr --level=2 -u discere-shapes.ads
 ```
 
-There are 38 tests:
+There are 46 tests:
 
 - every op's gradient against central finite differences (worst error
   below 10⁻⁴);
+- a layer norm and causal attention built from them, checked the same way;
 - shape errors;
 - XOR, learned 4/4 in 300 AdamW steps;
 - a next-token table, built from an embedding, a linear layer and

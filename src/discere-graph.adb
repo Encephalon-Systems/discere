@@ -358,6 +358,159 @@ package body Discere.Graph is
       end;
    end Embedding;
 
+   ------------------------------------------------- transformer pieces
+
+   function Normalize (G : in out Tape; A : Tensor; Eps : Real := 1.0E-5) return Tensor is
+   begin
+      Check (G, A, "Normalize");
+      declare
+         NA  : constant Node := Node_Of (G, A);
+         V   : constant Params.Real_Access := Zeros (Numel (NA.S));
+         Inv : constant Params.Real_Access := Zeros (NA.S.Rows);
+         N   : constant Real := Real (NA.S.Cols);
+
+         procedure Rows (Lo, Hi : Natural) is
+         begin
+            for R in Lo .. Hi loop
+               declare
+                  Mean, Var : Real := 0.0;
+               begin
+                  for C in 0 .. NA.S.Cols - 1 loop
+                     Mean := Mean + NA.Value (Offset (NA.S, R, C));
+                  end loop;
+                  Mean := Mean / N;
+                  for C in 0 .. NA.S.Cols - 1 loop
+                     Var := Var + (NA.Value (Offset (NA.S, R, C)) - Mean) ** 2;
+                  end loop;
+                  Inv (R) := 1.0 / Sqrt (Var / N + Eps);
+                  for C in 0 .. NA.S.Cols - 1 loop
+                     V (Offset (NA.S, R, C)) := (NA.Value (Offset (NA.S, R, C)) - Mean) * Inv (R);
+                  end loop;
+               end;
+            end loop;
+         end Rows;
+      begin
+         Parallel.For_Each (0, NA.S.Rows - 1, Rows'Access, Per_Item => 4 * Long_Long_Integer (NA.S.Cols));
+         return Push (G, (Kind => Op_Normalize, A => A.Id, S => NA.S, Value => V, Aux => Inv, others => <>));
+      end;
+   end Normalize;
+
+   function Mul_Row (G : in out Tape; A, Row : Tensor) return Tensor is
+   begin
+      Check (G, A, "Mul_Row");
+      Check (G, Row, "Mul_Row");
+      declare
+         NA : constant Node := Node_Of (G, A);
+         NR : constant Node := Node_Of (G, Row);
+         V  : Params.Real_Access;
+      begin
+         if not Row_Ok (NA.S, NR.S) then
+            raise Shape_Error with "Mul_Row: the row is not 1 x the columns";
+         end if;
+         V := Zeros (Numel (NA.S));
+         for R in 0 .. NA.S.Rows - 1 loop
+            for C in 0 .. NA.S.Cols - 1 loop
+               V (Offset (NA.S, R, C)) := NA.Value (Offset (NA.S, R, C)) * NR.Value (C);
+            end loop;
+         end loop;
+         return Push (G, (Kind => Op_Mul_Row, A => A.Id, B => Row.Id, S => NA.S, Value => V, others => <>));
+      end;
+   end Mul_Row;
+
+   function Softmax (G : in out Tape; A : Tensor) return Tensor is
+   begin
+      Check (G, A, "Softmax");
+      declare
+         NA : constant Node := Node_Of (G, A);
+         V  : constant Params.Real_Access := Zeros (Numel (NA.S));
+
+         procedure Rows (Lo, Hi : Natural) is
+         begin
+            for R in Lo .. Hi loop
+               Row_Log_Softmax (NA.S, NA.Value.all, V.all, R);
+               for C in 0 .. NA.S.Cols - 1 loop
+                  V (Offset (NA.S, R, C)) := Exp (V (Offset (NA.S, R, C)));
+               end loop;
+            end loop;
+         end Rows;
+      begin
+         Parallel.For_Each (0, NA.S.Rows - 1, Rows'Access, Per_Item => 48 * Long_Long_Integer (NA.S.Cols));
+         return Push (G, (Kind => Op_Softmax, A => A.Id, S => NA.S, Value => V, others => <>));
+      end;
+   end Softmax;
+
+   function Slice_Cols (G : in out Tape; A : Tensor; From, Count : Natural) return Tensor is
+   begin
+      Check (G, A, "Slice_Cols");
+      declare
+         NA : constant Node := Node_Of (G, A);
+      begin
+         if Count = 0 or else From + Count > NA.S.Cols then
+            raise Shape_Error with "Slice_Cols: the columns are not all A's";
+         end if;
+         declare
+            S : constant Shape := (Rows => NA.S.Rows, Cols => Count);
+            V : constant Params.Real_Access := Zeros (Numel (S));
+         begin
+            for R in 0 .. S.Rows - 1 loop
+               for C in 0 .. Count - 1 loop
+                  V (Offset (S, R, C)) := NA.Value (Offset (NA.S, R, From + C));
+               end loop;
+            end loop;
+            return Push (G, (Kind => Op_Slice_Cols, A => A.Id, P => From, S => S, Value => V, others => <>));
+         end;
+      end;
+   end Slice_Cols;
+
+   function Slice_Rows (G : in out Tape; A : Tensor; From, Count : Natural) return Tensor is
+   begin
+      Check (G, A, "Slice_Rows");
+      declare
+         NA : constant Node := Node_Of (G, A);
+      begin
+         if Count = 0 or else From + Count > NA.S.Rows then
+            raise Shape_Error with "Slice_Rows: the rows are not all A's";
+         end if;
+         declare
+            S : constant Shape := (Rows => Count, Cols => NA.S.Cols);
+            V : constant Params.Real_Access := Zeros (Numel (S));
+         begin
+            V.all := NA.Value (Offset (NA.S, From, 0) .. Offset (NA.S, From + Count - 1, NA.S.Cols - 1));
+            return Push (G, (Kind => Op_Slice_Rows, A => A.Id, P => From, S => S, Value => V, others => <>));
+         end;
+      end;
+   end Slice_Rows;
+
+   function Concat_Cols (G : in out Tape; A, B : Tensor) return Tensor is
+   begin
+      Check (G, A, "Concat_Cols");
+      Check (G, B, "Concat_Cols");
+      declare
+         NA : constant Node := Node_Of (G, A);
+         NB : constant Node := Node_Of (G, B);
+      begin
+         if NA.S.Rows /= NB.S.Rows or else NA.S.Cols + NB.S.Cols > Max_Dim
+           or else not Valid ((Rows => NA.S.Rows, Cols => NA.S.Cols + NB.S.Cols))
+         then
+            raise Shape_Error with "Concat_Cols: the rows differ";
+         end if;
+         declare
+            S : constant Shape := (Rows => NA.S.Rows, Cols => NA.S.Cols + NB.S.Cols);
+            V : constant Params.Real_Access := Zeros (Numel (S));
+         begin
+            for R in 0 .. S.Rows - 1 loop
+               for C in 0 .. NA.S.Cols - 1 loop
+                  V (Offset (S, R, C)) := NA.Value (Offset (NA.S, R, C));
+               end loop;
+               for C in 0 .. NB.S.Cols - 1 loop
+                  V (Offset (S, R, NA.S.Cols + C)) := NB.Value (Offset (NB.S, R, C));
+               end loop;
+            end loop;
+            return Push (G, (Kind => Op_Concat_Cols, A => A.Id, B => B.Id, S => S, Value => V, others => <>));
+         end;
+      end;
+   end Concat_Cols;
+
    -------------------------------------------------------------- backward
 
    procedure Backward (G : in out Tape; Loss : Tensor; St : in out Params.Store) is
@@ -568,6 +721,115 @@ package body Discere.Graph is
                      end Rows;
                   begin
                      Parallel.For_Each (0, SA.Rows - 1, Rows'Access, Per_Item => 4 * Long_Long_Integer (SA.Cols));
+                  end;
+
+               when Op_Normalize =>
+                  --  dx = inv * (d - mean (d) - y * mean (d * y)), per row.
+                  declare
+                     DA : Real_Array renames G.Nodes (N.A).Grad.all;
+                     Nc : constant Real := Real (N.S.Cols);
+
+                     procedure Rows (Lo, Hi : Natural) is
+                     begin
+                        for R in Lo .. Hi loop
+                           declare
+                              Md, Mdy : Real := 0.0;
+                           begin
+                              for C in 0 .. N.S.Cols - 1 loop
+                                 Md := Md + D (Offset (N.S, R, C));
+                                 Mdy := Mdy + D (Offset (N.S, R, C)) * Y (Offset (N.S, R, C));
+                              end loop;
+                              Md := Md / Nc;
+                              Mdy := Mdy / Nc;
+                              for C in 0 .. N.S.Cols - 1 loop
+                                 DA (Offset (N.S, R, C)) := DA (Offset (N.S, R, C))
+                                   + N.Aux (R) * (D (Offset (N.S, R, C)) - Md - Y (Offset (N.S, R, C)) * Mdy);
+                              end loop;
+                           end;
+                        end loop;
+                     end Rows;
+                  begin
+                     Parallel.For_Each (0, N.S.Rows - 1, Rows'Access, Per_Item => 6 * Long_Long_Integer (N.S.Cols));
+                  end;
+
+               when Op_Mul_Row =>
+                  declare
+                     DA : Real_Array renames G.Nodes (N.A).Grad.all;
+                     DR : Real_Array renames G.Nodes (N.B).Grad.all;
+                     XA : Real_Array renames G.Nodes (N.A).Value.all;
+                     XR : Real_Array renames G.Nodes (N.B).Value.all;
+                  begin
+                     for R in 0 .. N.S.Rows - 1 loop
+                        for C in 0 .. N.S.Cols - 1 loop
+                           DA (Offset (N.S, R, C)) := DA (Offset (N.S, R, C)) + D (Offset (N.S, R, C)) * XR (C);
+                           DR (C) := DR (C) + D (Offset (N.S, R, C)) * XA (Offset (N.S, R, C));
+                        end loop;
+                     end loop;
+                  end;
+
+               when Op_Softmax =>
+                  --  dx = y * (d - sum (d * y)), per row.
+                  declare
+                     DA : Real_Array renames G.Nodes (N.A).Grad.all;
+
+                     procedure Rows (Lo, Hi : Natural) is
+                     begin
+                        for R in Lo .. Hi loop
+                           declare
+                              Dot : Real := 0.0;
+                           begin
+                              for C in 0 .. N.S.Cols - 1 loop
+                                 Dot := Dot + D (Offset (N.S, R, C)) * Y (Offset (N.S, R, C));
+                              end loop;
+                              for C in 0 .. N.S.Cols - 1 loop
+                                 DA (Offset (N.S, R, C)) := DA (Offset (N.S, R, C))
+                                   + Y (Offset (N.S, R, C)) * (D (Offset (N.S, R, C)) - Dot);
+                              end loop;
+                           end;
+                        end loop;
+                     end Rows;
+                  begin
+                     Parallel.For_Each (0, N.S.Rows - 1, Rows'Access, Per_Item => 4 * Long_Long_Integer (N.S.Cols));
+                  end;
+
+               when Op_Slice_Cols =>
+                  declare
+                     SA : constant Shape := G.Nodes (N.A).S;
+                     DA : Real_Array renames G.Nodes (N.A).Grad.all;
+                  begin
+                     for R in 0 .. N.S.Rows - 1 loop
+                        for C in 0 .. N.S.Cols - 1 loop
+                           DA (Offset (SA, R, N.P + C)) := DA (Offset (SA, R, N.P + C)) + D (Offset (N.S, R, C));
+                        end loop;
+                     end loop;
+                  end;
+
+               when Op_Slice_Rows =>
+                  declare
+                     SA    : constant Shape := G.Nodes (N.A).S;
+                     DA    : Real_Array renames G.Nodes (N.A).Grad.all;
+                     First : constant Natural := Offset (SA, N.P, 0);
+                  begin
+                     for I in D'Range loop
+                        DA (First + I) := DA (First + I) + D (I);
+                     end loop;
+                  end;
+
+               when Op_Concat_Cols =>
+                  declare
+                     SA : constant Shape := G.Nodes (N.A).S;
+                     SB : constant Shape := G.Nodes (N.B).S;
+                     DA : Real_Array renames G.Nodes (N.A).Grad.all;
+                     DB : Real_Array renames G.Nodes (N.B).Grad.all;
+                  begin
+                     for R in 0 .. N.S.Rows - 1 loop
+                        for C in 0 .. SA.Cols - 1 loop
+                           DA (Offset (SA, R, C)) := DA (Offset (SA, R, C)) + D (Offset (N.S, R, C));
+                        end loop;
+                        for C in 0 .. SB.Cols - 1 loop
+                           DB (Offset (SB, R, C)) := DB (Offset (SB, R, C)) + D (Offset (N.S, R, SA.Cols + C));
+                        end loop;
+                     end loop;
                   end;
 
                when Op_Embedding =>

@@ -88,6 +88,25 @@ procedure Test_Discere is
      (Cross_Entropy (G, Matmul (G, P (G, P1), P (G, P3)), [0, 1, 1]));
    function B_Embedding (G : in out Graph.Tape) return Tensor is
      (Weigh (G, Embedding (G, St, P5, [3, 0, 3])));
+   function B_Normalize (G : in out Graph.Tape) return Tensor is (Weigh (G, Normalize (G, P (G, P1))));
+   function B_Mul_Row (G : in out Graph.Tape) return Tensor is (Weigh (G, Mul_Row (G, P (G, P1), P (G, P4))));
+   function B_Layer_Norm (G : in out Graph.Tape) return Tensor is
+     (Weigh (G, Add_Row (G, Mul_Row (G, Normalize (G, Mul (G, P (G, P1), P (G, P2))), P (G, P4)), P (G, P4))));
+   function B_Softmax (G : in out Graph.Tape) return Tensor is (Weigh (G, Softmax (G, P (G, P1))));
+   function B_Slice_Cols (G : in out Graph.Tape) return Tensor is (Weigh (G, Slice_Cols (G, P (G, P1), 1, 2)));
+   function B_Slice_Rows (G : in out Graph.Tape) return Tensor is (Weigh (G, Slice_Rows (G, P (G, P1), 1, 2)));
+   function B_Concat_Cols (G : in out Graph.Tape) return Tensor is
+     (Weigh (G, Concat_Cols (G, P (G, P1), Slice_Cols (G, P (G, P2), 0, 3))));
+   --  One attention head, causal: softmax (Q Kt / 2 + mask) V.
+   function B_Attention (G : in out Graph.Tape) return Tensor is
+      Q    : constant Tensor := Slice_Cols (G, P (G, P1), 0, 2);
+      K    : constant Tensor := Slice_Cols (G, P (G, P2), 0, 2);
+      V    : constant Tensor := Slice_Cols (G, P (G, P2), 2, 2);
+      Mask : constant Tensor :=
+        Input (G, (Rows => 3, Cols => 3), [0.0, -1.0E9, -1.0E9, 0.0, 0.0, -1.0E9, 0.0, 0.0, 0.0]);
+   begin
+      return Weigh (G, Matmul (G, Softmax (G, Add (G, Scale (G, Matmul (G, Q, Transpose (G, K)), 0.5), Mask)), V));
+   end B_Attention;
    function B_Mlp (G : in out Graph.Tape) return Tensor is
      (Cross_Entropy
         (G, Matmul (G, Tanh (G, Add_Row (G, Mul (G, P (G, P1), P (G, P2)), P (G, P4))), P (G, P3)),
@@ -523,6 +542,14 @@ begin
    Check_Grad ("Log_Softmax", B_Log_Softmax'Access);
    Check_Grad ("Cross_Entropy", B_Cross_Entropy'Access);
    Check_Grad ("Embedding", B_Embedding'Access);
+   Check_Grad ("Normalize", B_Normalize'Access);
+   Check_Grad ("Mul_Row", B_Mul_Row'Access);
+   Check_Grad ("a layer norm", B_Layer_Norm'Access);
+   Check_Grad ("Softmax", B_Softmax'Access);
+   Check_Grad ("Slice_Cols", B_Slice_Cols'Access);
+   Check_Grad ("Slice_Rows", B_Slice_Rows'Access);
+   Check_Grad ("Concat_Cols", B_Concat_Cols'Access);
+   Check_Grad ("causal attention", B_Attention'Access);
    Check_Grad ("a small MLP", B_Mlp'Access);
    Check_Shape_Errors;
    Check_Xor;
