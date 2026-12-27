@@ -107,6 +107,24 @@ procedure Test_Discere is
    begin
       return Weigh (G, Matmul (G, Softmax (G, Add (G, Scale (G, Matmul (G, Q, Transpose (G, K)), 0.5), Mask)), V));
    end B_Attention;
+   --  Beside frozen weights (Input leaves): Backward computes no gradient
+   --  for them, and the parameters' gradients must not change for it.
+   function Fixed (Rows, Cols : Positive) return Real_Array is
+     [for I in 0 .. Rows * Cols - 1 => 0.2 + 0.6 * Real ((I * 5) mod 7) / 7.0];
+   function B_Frozen_Right (G : in out Graph.Tape) return Tensor is
+     (Weigh (G, Matmul (G, P (G, P1), Input (G, (Rows => 4, Cols => 2), Fixed (4, 2)))));
+   function B_Frozen_Left (G : in out Graph.Tape) return Tensor is
+     (Weigh (G, Matmul (G, Input (G, (Rows => 2, Cols => 3), Fixed (2, 3)), P (G, P1))));
+   function B_Frozen_Both (G : in out Graph.Tape) return Tensor is
+     (Weigh (G, Add (G, Matmul (G, Input (G, (Rows => 3, Cols => 4), Fixed (3, 4)),
+                                    Input (G, (Rows => 4, Cols => 4), Fixed (4, 4))),
+                     P (G, P2))));
+   --  An adapter on a frozen weight, as Aeterna learns: X W + (X A) B, with
+   --  X = P1 (3x4), W frozen (4x4), A = P3 (4x2), B = two rows of P2 (2x4).
+   function B_Frozen_Lora (G : in out Graph.Tape) return Tensor is
+     (Weigh (G, Add (G, Matmul (G, P (G, P1), Input (G, (Rows => 4, Cols => 4), Fixed (4, 4))),
+                     Matmul (G, Matmul (G, P (G, P1), P (G, P3)), Slice_Rows (G, P (G, P2), 1, 2)))));
+
    function B_Mlp (G : in out Graph.Tape) return Tensor is
      (Cross_Entropy
         (G, Matmul (G, Tanh (G, Add_Row (G, Mul (G, P (G, P1), P (G, P2)), P (G, P4))), P (G, P3)),
@@ -551,6 +569,21 @@ begin
    Check_Grad ("Concat_Cols", B_Concat_Cols'Access);
    Check_Grad ("causal attention", B_Attention'Access);
    Check_Grad ("a small MLP", B_Mlp'Access);
+   Check_Grad ("Matmul by a frozen weight", B_Frozen_Right'Access);
+   Check_Grad ("Matmul of a frozen weight", B_Frozen_Left'Access);
+   Check_Grad ("a frozen product beside a parameter", B_Frozen_Both'Access);
+   Check_Grad ("an adapter on a frozen weight", B_Frozen_Lora'Access);
+   declare
+      G : Graph.Tape;
+      W : constant Tensor := Input (G, (Rows => 4, Cols => 2), Fixed (4, 2));
+      L : constant Tensor := Weigh (G, Matmul (G, P (G, P1), W));
+   begin
+      Zero_Grad (St);
+      Backward (G, L, St);
+      Expect ((for all V of Grad (G, W) => V = 0.0) and then (for some V of Grad (St, P1) => V /= 0.0),
+              "a frozen weight gets no gradient; the parameter beside it does");
+      Clear (G);
+   end;
    Check_Shape_Errors;
    Check_Xor;
    Check_Next_Token;

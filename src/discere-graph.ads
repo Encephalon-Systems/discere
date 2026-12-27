@@ -71,8 +71,10 @@ package Discere.Graph is
    function Item (G : Tape; T : Tensor) return Real;   --  a 1 x 1 tensor's value
    function Grad (G : Tape; T : Tensor) return Real_Array;
 
-   --  Gradients of the 1 x 1 tensor Loss with respect to every node, and
-   --  accumulated (+=) into the parameters' gradients in St.
+   --  Gradients of the 1 x 1 tensor Loss with respect to every node from
+   --  which a parameter is reached, accumulated (+=) into the parameters'
+   --  gradients in St. Other nodes (an Input, and ops on Inputs alone) are
+   --  skipped, and Grad reads zeros for them.
    procedure Backward (G : in out Tape; Loss : Tensor; St : in out Params.Store);
 
    --  Forget every node (free their storage). Tensors from before are dead.
@@ -106,6 +108,7 @@ private
       Grad   : Params.Real_Access;
       Ids    : Index_Access;   --  targets or embedding ids
       Aux    : Params.Real_Access;   --  saved forward data (softmax; 1/std per row)
+      Needs  : Boolean := False;     --  a parameter is reached from here (Push sets it)
    end record;
 
    package Node_Vectors is new Ada.Containers.Vectors (Node_Id, Node);

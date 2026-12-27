@@ -15,9 +15,19 @@ package body Discere.Graph is
    function Zeros (N : Positive) return Params.Real_Access is
      (new Real_Array'[0 .. N - 1 => 0.0]);
 
+   --  A node needs a gradient when a parameter is reached from it: a
+   --  parameter, an embedding (its table is one), or an op with such an
+   --  input. Backward skips every other node, and an op computes no
+   --  gradient for an input that needs none: in learning beside frozen
+   --  weights (Input leaves), the gradient of those weights was a third of
+   --  every Matmul's work, computed and never read.
    function Push (G : in out Tape; N : Node) return Tensor is
+      M : Node := N;
    begin
-      G.Nodes.Append (N);
+      M.Needs := N.Kind in Param_Leaf | Op_Embedding
+        or else (N.Kind /= Leaf and then N.A in 1 .. G.Nodes.Last_Index and then G.Nodes (N.A).Needs)
+        or else (N.Kind /= Leaf and then N.B in 1 .. G.Nodes.Last_Index and then G.Nodes (N.B).Needs);
+      G.Nodes.Append (M);
       return (Id => G.Nodes.Last_Index);
    end Push;
 
@@ -178,14 +188,23 @@ package body Discere.Graph is
             V : constant Params.Real_Access := Zeros (Numel (S));
 
             procedure Rows (Lo, Hi : Natural) is
+               --  Each row's start once, not Offset (and its checked
+               --  contract) per element: the inner loop is then plain
+               --  arrays, which GCC vectorises. Same sums, same order.
+               XA : Real_Array renames NA.Value.all;
+               XB : Real_Array renames NB.Value.all;
+               VV : Real_Array renames V.all;
+               M  : constant Natural := NB.S.Cols;
             begin
                for I in Lo .. Hi loop
                   for K in 0 .. NA.S.Cols - 1 loop
                      declare
-                        AIK : constant Real := NA.Value (Offset (NA.S, I, K));
+                        AIK : constant Real := XA (I * NA.S.Cols + K);
+                        VI  : constant Natural := I * M;
+                        BK  : constant Natural := K * M;
                      begin
-                        for J in 0 .. NB.S.Cols - 1 loop
-                           V (Offset (S, I, J)) := V (Offset (S, I, J)) + AIK * NB.Value (Offset (NB.S, K, J));
+                        for J in 0 .. M - 1 loop
+                           VV (VI + J) := VV (VI + J) + AIK * XB (BK + J);
                         end loop;
                      end;
                   end loop;
@@ -529,6 +548,9 @@ package body Discere.Graph is
       G.Nodes (Loss.Id).Grad (0) := 1.0;
 
       for Id in reverse 1 .. Loss.Id loop
+         if not G.Nodes (Id).Needs then
+            goto Next;
+         end if;
          declare
             N  : constant Node := G.Nodes (Id);
             D  : Real_Array renames N.Grad.all;
@@ -618,18 +640,36 @@ package body Discere.Graph is
                      XA : Real_Array renames G.Nodes (N.A).Value.all;
                      XB : Real_Array renames G.Nodes (N.B).Value.all;
                      --  dA = dC Bt, by rows of A.
+                     --  Each DA (I, K) adds its terms J = 0, 1, ... into a
+                     --  sum that starts at zero, then the sum into DA: the
+                     --  sums of a whole row I are kept side by side in Acc
+                     --  and grown together, over B transposed (Bt), so the
+                     --  inner loop runs over contiguous memory and GCC
+                     --  vectorises it. Each sum still adds the same terms in
+                     --  the same order, so the bits are those of a dot
+                     --  product per element.
+                     M  : constant Natural := SB.Cols;
+                     KC : constant Natural := SA.Cols;
+                     Bt : Params.Real_Access;
+
                      procedure A_Rows (Lo, Hi : Natural) is
+                        Acc : Real_Array (0 .. KC - 1);
+                        T   : Real_Array renames Bt.all;
                      begin
                         for I in Lo .. Hi loop
-                           for K in 0 .. SA.Cols - 1 loop
+                           Acc := [others => 0.0];
+                           for J in 0 .. M - 1 loop
                               declare
-                                 Acc : Real := 0.0;
+                                 DIJ : constant Real := D (I * M + J);
+                                 TJ  : constant Natural := J * KC;
                               begin
-                                 for J in 0 .. SB.Cols - 1 loop
-                                    Acc := Acc + D (Offset (N.S, I, J)) * XB (Offset (SB, K, J));
+                                 for K in 0 .. KC - 1 loop
+                                    Acc (K) := Acc (K) + DIJ * T (TJ + K);
                                  end loop;
-                                 DA (Offset (SA, I, K)) := DA (Offset (SA, I, K)) + Acc;
                               end;
+                           end loop;
+                           for K in 0 .. KC - 1 loop
+                              DA (I * KC + K) := DA (I * KC + K) + Acc (K);
                            end loop;
                         end loop;
                      end A_Rows;
@@ -637,14 +677,17 @@ package body Discere.Graph is
                      --  dB = At dC, by rows of B. Each element still adds
                      --  its terms in the order of A's rows.
                      procedure B_Rows (Lo, Hi : Natural) is
+                        M : constant Natural := SB.Cols;
                      begin
                         for K in Lo .. Hi loop
                            for I in 0 .. SA.Rows - 1 loop
                               declare
-                                 AIK : constant Real := XA (Offset (SA, I, K));
+                                 AIK : constant Real := XA (I * SA.Cols + K);
+                                 BK  : constant Natural := K * M;
+                                 DI  : constant Natural := I * M;
                               begin
-                                 for J in 0 .. SB.Cols - 1 loop
-                                    DB (Offset (SB, K, J)) := DB (Offset (SB, K, J)) + AIK * D (Offset (N.S, I, J));
+                                 for J in 0 .. M - 1 loop
+                                    DB (BK + J) := DB (BK + J) + AIK * D (DI + J);
                                  end loop;
                               end;
                            end loop;
@@ -653,8 +696,21 @@ package body Discere.Graph is
 
                      Work : constant Long_Long_Integer := Long_Long_Integer (SB.Cols);
                   begin
-                     Parallel.For_Each (0, SA.Rows - 1, A_Rows'Access, Per_Item => Work * Long_Long_Integer (SA.Cols));
-                     Parallel.For_Each (0, SB.Rows - 1, B_Rows'Access, Per_Item => Work * Long_Long_Integer (SA.Rows));
+                     if G.Nodes (N.A).Needs then
+                        Bt := Zeros (Numel (SB));
+                        for K in 0 .. KC - 1 loop
+                           for J in 0 .. M - 1 loop
+                              Bt (J * KC + K) := XB (K * M + J);
+                           end loop;
+                        end loop;
+                        Parallel.For_Each (0, SA.Rows - 1, A_Rows'Access,
+                                           Per_Item => Work * Long_Long_Integer (SA.Cols));
+                     end if;
+                     Free (Bt);
+                     if G.Nodes (N.B).Needs then
+                        Parallel.For_Each (0, SB.Rows - 1, B_Rows'Access,
+                                           Per_Item => Work * Long_Long_Integer (SA.Rows));
+                     end if;
                   end;
 
                when Op_Transpose =>
@@ -845,6 +901,7 @@ package body Discere.Graph is
                   end;
             end case;
          end;
+         <<Next>>
       end loop;
    end Backward;
 

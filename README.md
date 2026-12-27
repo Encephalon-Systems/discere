@@ -19,7 +19,7 @@ machine's physical cores (at least one thread): six cores, three threads.
 |---|---|
 | `Discere.Shapes` | Shapes, element counts and row-major offsets. SPARK: 18 checks proved, so no overflow and no index outside a tensor. |
 | `Discere.Params` | Trainable parameters: value, gradient and AdamW's moments, in a `Store` that outlives each step's tape. |
-| `Discere.Graph` | `Tensor`s on a `Tape`. Every op computes its value at once and records how it was made. `Backward` accumulates gradients, adding parameters' gradients into the `Store`. |
+| `Discere.Graph` | `Tensor`s on a `Tape`. Every op computes its value at once and records how it was made. `Backward` accumulates gradients, adding parameters' gradients into the `Store`; nodes from which no parameter is reached get none. |
 | `Discere.NN` | `Linear` and `Embedding` layers, with deterministic initialisation from a seeded generator. |
 | `Discere.Optim` | SGD, and AdamW with decoupled weight decay and bias correction. |
 | `Discere.Persist` | Saving and restoring what a `Store` has learned, to resume training exactly. |
@@ -85,11 +85,14 @@ alr build && bin/test_discere     # or: gprbuild -P discere.gpr
 gnatprove -P discere.gpr --level=2 -u discere-shapes.ads
 ```
 
-There are 46 tests:
+There are 51 tests:
 
 - every op's gradient against central finite differences (worst error
   below 10⁻⁴);
 - a layer norm and causal attention built from them, checked the same way;
+- learning beside frozen weights (`Input` leaves), as an adapter learns:
+  the parameters' gradients checked the same way, and no gradient for the
+  frozen weight;
 - shape errors;
 - XOR, learned 4/4 in 300 AdamW steps;
 - a next-token table, built from an embedding, a linear layer and
@@ -106,14 +109,34 @@ restore of one AdamW moment fails three of the persistence tests.
 Floating-point kernels are plain Ada. Proving them free of float overflow
 would need bounds on the data, which training does not have. The tests are
 built with `-gnata`, so every `Offset` precondition is also checked at run
-time.
+time, except in the matrix product's three loops, which compute each row's
+start once (see Speed); Ada's own index checks still guard every access.
+
+## Speed
+
+Forward and backward through three adapter layers at Intellectus's sizes
+(64 rows, 576 by 1,536 frozen weights, rank-8 adapters), six threads: 0.75 s
+before these two changes, 0.13 s after, with the gradients' bits unchanged:
+
+- `Backward` skips every node from which no parameter is reached, and a
+  product computes no gradient for an input that needs none. Beside frozen
+  weights that gradient was a third of each product's work, computed and
+  never read (0.75 s to 0.47 s).
+- The product's loops compute each row's start once instead of calling
+  `Offset`, with its checked contract, for every element; the inner loops
+  are then plain arrays, which GCC vectorises (0.47 s to 0.13 s). The
+  backward pass for the left input keeps one row of sums side by side over
+  the right input transposed, so each sum still adds the same terms in the
+  same order.
+
+`-O3` and `-march=native` gain nothing on top, so the library stays at
+`-O2`, and its builds run on any x86-64 processor.
 
 ## Not yet
 
 - 3-D tensors and batched attention, which Sermo needs
 - layer norm
 - loading Sermo's weights
-- multithreading
 
 ## Licence
 
