@@ -532,6 +532,89 @@ package body Discere.Graph is
 
    -------------------------------------------------------------- backward
 
+   --  The gradients of C = A B, given dC (D): dA = dC Bt and dB = At dC,
+   --  each added into what A and B have.
+   procedure Matmul_Grads (G : in out Tape; N : Node; D : Real_Array) is
+         SA : constant Shape := G.Nodes (N.A).S;
+         SB : constant Shape := G.Nodes (N.B).S;
+         DA : Real_Array renames G.Nodes (N.A).Grad.all;
+         DB : Real_Array renames G.Nodes (N.B).Grad.all;
+         XA : Real_Array renames G.Nodes (N.A).Value.all;
+         XB : Real_Array renames G.Nodes (N.B).Value.all;
+         --  dA = dC Bt, by rows of A.
+         --  Each DA (I, K) adds its terms J = 0, 1, ... into a
+         --  sum that starts at zero, then the sum into DA: the
+         --  sums of a whole row I are kept side by side in Acc
+         --  and grown together, over B transposed (Bt), so the
+         --  inner loop runs over contiguous memory and GCC
+         --  vectorises it. Each sum still adds the same terms in
+         --  the same order, so the bits are those of a dot
+         --  product per element.
+         M  : constant Natural := SB.Cols;
+         KC : constant Natural := SA.Cols;
+         Bt : Params.Real_Access;
+
+         procedure A_Rows (Lo, Hi : Natural) is
+            Acc : Real_Array (0 .. KC - 1);
+            T   : Real_Array renames Bt.all;
+         begin
+            for I in Lo .. Hi loop
+               Acc := [others => 0.0];
+               for J in 0 .. M - 1 loop
+                  declare
+                     DIJ : constant Real := D (I * M + J);
+                     TJ  : constant Natural := J * KC;
+                  begin
+                     for K in 0 .. KC - 1 loop
+                        Acc (K) := Acc (K) + DIJ * T (TJ + K);
+                     end loop;
+                  end;
+               end loop;
+               for K in 0 .. KC - 1 loop
+                  DA (I * KC + K) := DA (I * KC + K) + Acc (K);
+               end loop;
+            end loop;
+         end A_Rows;
+
+         --  dB = At dC, by rows of B. Each element still adds
+         --  its terms in the order of A's rows.
+         procedure B_Rows (Lo, Hi : Natural) is
+            M : constant Natural := SB.Cols;
+         begin
+            for K in Lo .. Hi loop
+               for I in 0 .. SA.Rows - 1 loop
+                  declare
+                     AIK : constant Real := XA (I * SA.Cols + K);
+                     BK  : constant Natural := K * M;
+                     DI  : constant Natural := I * M;
+                  begin
+                     for J in 0 .. M - 1 loop
+                        DB (BK + J) := DB (BK + J) + AIK * D (DI + J);
+                     end loop;
+                  end;
+               end loop;
+            end loop;
+         end B_Rows;
+
+         Work : constant Long_Long_Integer := Long_Long_Integer (SB.Cols);
+   begin
+         if G.Nodes (N.A).Needs then
+            Bt := Zeros (Numel (SB));
+            for K in 0 .. KC - 1 loop
+               for J in 0 .. M - 1 loop
+                  Bt (J * KC + K) := XB (K * M + J);
+               end loop;
+            end loop;
+            Parallel.For_Each (0, SA.Rows - 1, A_Rows'Access,
+                               Per_Item => Work * Long_Long_Integer (SA.Cols));
+         end if;
+         Free (Bt);
+         if G.Nodes (N.B).Needs then
+            Parallel.For_Each (0, SB.Rows - 1, B_Rows'Access,
+                               Per_Item => Work * Long_Long_Integer (SA.Rows));
+         end if;
+   end Matmul_Grads;
+
    procedure Backward (G : in out Tape; Loss : Tensor; St : in out Params.Store) is
    begin
       Check (G, Loss, "Backward");
@@ -632,86 +715,7 @@ package body Discere.Graph is
                   end;
 
                when Op_Matmul =>
-                  declare
-                     SA : constant Shape := G.Nodes (N.A).S;
-                     SB : constant Shape := G.Nodes (N.B).S;
-                     DA : Real_Array renames G.Nodes (N.A).Grad.all;
-                     DB : Real_Array renames G.Nodes (N.B).Grad.all;
-                     XA : Real_Array renames G.Nodes (N.A).Value.all;
-                     XB : Real_Array renames G.Nodes (N.B).Value.all;
-                     --  dA = dC Bt, by rows of A.
-                     --  Each DA (I, K) adds its terms J = 0, 1, ... into a
-                     --  sum that starts at zero, then the sum into DA: the
-                     --  sums of a whole row I are kept side by side in Acc
-                     --  and grown together, over B transposed (Bt), so the
-                     --  inner loop runs over contiguous memory and GCC
-                     --  vectorises it. Each sum still adds the same terms in
-                     --  the same order, so the bits are those of a dot
-                     --  product per element.
-                     M  : constant Natural := SB.Cols;
-                     KC : constant Natural := SA.Cols;
-                     Bt : Params.Real_Access;
-
-                     procedure A_Rows (Lo, Hi : Natural) is
-                        Acc : Real_Array (0 .. KC - 1);
-                        T   : Real_Array renames Bt.all;
-                     begin
-                        for I in Lo .. Hi loop
-                           Acc := [others => 0.0];
-                           for J in 0 .. M - 1 loop
-                              declare
-                                 DIJ : constant Real := D (I * M + J);
-                                 TJ  : constant Natural := J * KC;
-                              begin
-                                 for K in 0 .. KC - 1 loop
-                                    Acc (K) := Acc (K) + DIJ * T (TJ + K);
-                                 end loop;
-                              end;
-                           end loop;
-                           for K in 0 .. KC - 1 loop
-                              DA (I * KC + K) := DA (I * KC + K) + Acc (K);
-                           end loop;
-                        end loop;
-                     end A_Rows;
-
-                     --  dB = At dC, by rows of B. Each element still adds
-                     --  its terms in the order of A's rows.
-                     procedure B_Rows (Lo, Hi : Natural) is
-                        M : constant Natural := SB.Cols;
-                     begin
-                        for K in Lo .. Hi loop
-                           for I in 0 .. SA.Rows - 1 loop
-                              declare
-                                 AIK : constant Real := XA (I * SA.Cols + K);
-                                 BK  : constant Natural := K * M;
-                                 DI  : constant Natural := I * M;
-                              begin
-                                 for J in 0 .. M - 1 loop
-                                    DB (BK + J) := DB (BK + J) + AIK * D (DI + J);
-                                 end loop;
-                              end;
-                           end loop;
-                        end loop;
-                     end B_Rows;
-
-                     Work : constant Long_Long_Integer := Long_Long_Integer (SB.Cols);
-                  begin
-                     if G.Nodes (N.A).Needs then
-                        Bt := Zeros (Numel (SB));
-                        for K in 0 .. KC - 1 loop
-                           for J in 0 .. M - 1 loop
-                              Bt (J * KC + K) := XB (K * M + J);
-                           end loop;
-                        end loop;
-                        Parallel.For_Each (0, SA.Rows - 1, A_Rows'Access,
-                                           Per_Item => Work * Long_Long_Integer (SA.Cols));
-                     end if;
-                     Free (Bt);
-                     if G.Nodes (N.B).Needs then
-                        Parallel.For_Each (0, SB.Rows - 1, B_Rows'Access,
-                                           Per_Item => Work * Long_Long_Integer (SA.Rows));
-                     end if;
-                  end;
+                  Matmul_Grads (G, N, D);
 
                when Op_Transpose =>
                   declare
